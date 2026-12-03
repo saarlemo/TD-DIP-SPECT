@@ -230,7 +230,7 @@ def resample_density(density, source_origin, source_spacing, shape, origin, spac
 
 
 def calibrate_gain(static_dir, device):
-    """Fit the study's full-FOV, eight-gate count-ratio gain on the GPU."""
+    """Fit one count-ratio gain on the eight-gate multiresolution reconstruction grid."""
     import torch
     import cupy
 
@@ -239,20 +239,27 @@ def calibrate_gain(static_dir, device):
         device = torch.device('cuda', torch.cuda.current_device())
     torch.cuda.set_device(device)
     cupy.cuda.Device(device.index or 0).use()
+    rays, roi_shape, coarse_scale = 13, (32, 32, 32), .25
     study = open_study('static', static_dir, static_dir, 8, device, subsets=1,
-                       rays=13, cache_size=1, full_fov=True, gain_override=1)
-    native_spacing = np.full(3, VOXEL_MM)
-    native_origin = -np.asarray(NATIVE_SHAPE) * native_spacing / 2
+                       rays=rays, roi_shape=roi_shape, coarse_scale=coarse_scale,
+                       cache_size=1, gain_override=1)
+    manifest = study.static_manifest
+    native_spacing = np.asarray(manifest['voxel_size_mm'], dtype=float)
+    native_origin = -np.asarray(manifest['image_shape_xyz']) * native_spacing / 2
+    density_scale = np.float32(1e6 / np.prod(native_spacing))
     total_prompt = total_scatter = total_projection = 0.
     for gate in range(8):
         options = study.projector(gate)
-        shape = np.array([options.Nx, options.Ny, options.Nz], int).reshape(3)
-        origin = np.array([options.bx, options.by, options.bz], float).reshape(3)
-        spacing = np.array([options.dx, options.dy, options.dz], float).reshape(3)
-        with np.load(static_dir / f'truth_{gate + 1:03d}.npz') as source:
-            density = source['data'] * np.float32(1e6 / np.prod(native_spacing))
-        truth = resample_density(density, native_origin, native_spacing, shape, origin, spacing)
-        image = torch.as_tensor(truth.ravel(order='F').copy(), device=device)
+        shapes = np.column_stack((options.Nx, options.Ny, options.Nz)).astype(int)
+        origins = np.column_stack((options.bx, options.by, options.bz))
+        spacings = np.column_stack((options.dx, options.dy, options.dz))
+        with np.load(static_dir / manifest['truth_files'][gate]) as source:
+            density = source['data'] * density_scale
+        packed_truth = np.concatenate([
+            resample_density(density, native_origin, native_spacing, shape, origin, spacing).ravel(order='F')
+            for shape, origin, spacing in zip(shapes, origins, spacings)
+        ])
+        image = torch.as_tensor(packed_truth, device=device)
         with torch.no_grad():
             projected = study.forward(gate, 0, image)
             prompt, scatter, mask = study.frame_data(gate, 0, device)
@@ -264,7 +271,8 @@ def calibrate_gain(static_dir, device):
         raise ValueError('Cannot calibrate gain: nonpositive net or projected counts')
     result = dict(gain=(total_prompt - total_scatter) / total_projection,
                   reconstruction_units='kBq/mL', calibration_reference_gate_count=8,
-                  calibration_full_fov=True, rays=13,
+                  calibration_full_fov=False, rays=rays,
+                  roi_shape_xyz=roi_shape, coarse_scale=coarse_scale,
                   formula='(sum(prompt) - sum(scatter)) / sum(exposure * masked A(truth))',
                   prompt_counts=total_prompt, scatter_counts=total_scatter,
                   unit_gain_projected_truth_counts=total_projection)
@@ -274,7 +282,7 @@ def calibrate_gain(static_dir, device):
 
 
 def prepared_exists(output, gates, seed):
-    """Check the manifests and files written by a complete preparation."""
+    """Check that the prepared counts and geometry can be reused."""
     try:
         static = output / 'static'
         for count in {8, gates}:
@@ -292,10 +300,8 @@ def prepared_exists(output, gates, seed):
                 or manifest['allocation_seed'] != seed):
             return False
         files = [manifest['timeline_geometry_file'], *manifest['count_files'].values()]
-        calibration = json.loads((static / 'gain_calibration.json').read_text())
         return (set(manifest['count_files']) == set(WINDOWS)
-                and all((directory / name).is_file() for name in files)
-                and np.isfinite(calibration['gain']) and calibration['gain'] > 0)
+                and all((directory / name).is_file() for name in files))
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -314,17 +320,27 @@ def main():
     static = output / 'static'
     dynamic = output / 'dynamic'
     reference = static / 'gates_8'
-    if output.exists() and any(output.iterdir()):
-        if prepared_exists(output, args.gates, args.seed):
+    reuse = output.exists() and any(output.iterdir())
+    if reuse:
+        if not prepared_exists(output, args.gates, args.seed):
+            parser.error(f'Output directory contains incomplete, invalid, or incompatible data: {output}; remove it before retrying')
+        try:
+            calibration = json.loads((static / 'gain_calibration.json').read_text())
+            valid_gain = (calibration['calibration_full_fov'] is False
+                          and np.isfinite(calibration['gain']) and calibration['gain'] > 0)
+        except (OSError, ValueError, KeyError, TypeError):
+            valid_gain = False
+        if valid_gain:
             print(f'Prepared data already exists; skipping: {output}', flush=True)
             return
-        parser.error(f'Output directory contains incomplete, invalid, or incompatible data: {output}; remove it before retrying')
     import torch
     import cupy
     from omegatomo.projector import proj
     if not torch.cuda.is_available():
         parser.error('A CUDA or ROCm GPU is required to calibrate the gain')
-    if args.gates == 8:
+    if reuse:
+        print(f'Reusing prepared counts and recalibrating gain: {output}', flush=True)
+    elif args.gates == 8:
         prepare_gates(args.simind_dir, args.xcat_dir, reference, dynamic / 'gates_8', 8, args.seed)
     else:
         prepare_gates(args.simind_dir, args.xcat_dir, reference, None, 8, args.seed)
