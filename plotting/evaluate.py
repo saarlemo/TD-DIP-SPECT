@@ -203,7 +203,9 @@ def main():
         sources.append((method, source)); handles.append(handle)
     if not 0 <= args.slice < geometry[0][0,2]: p.error('Axial slice is outside ROI')
     if args.mode == 'dynamic' and not 0 <= args.cycle < 1200: p.error('Cycle must be 0..1199')
-    wall, cavity, truth = masks_for_study(args.study, manifest, geometry, args.masks or args.output/'truth_masks.npz')
+    wall, cavity, truth_mbq_ml = masks_for_study(
+        args.study, manifest, geometry, args.masks or args.output/'truth_masks.npz')
+    truth = truth_mbq_ml * 1000  # Convert cached MBq/mL to reconstruction kBq/mL.
     peak = 75 * 210 / 11_681_335 * 1e6 / np.prod(manifest['voxel_size_mm'])
     selected = 0 if args.mode == 'static' else args.cycle * gates
     slices = {}; summaries = []
