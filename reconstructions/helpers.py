@@ -170,11 +170,15 @@ class XCATStudy:
             self._gate = gate
         return self._gate_data
 
-    def projector(self, frame):
+    def projector(self, frame, *, positions_per_subset=1):
         gate = int(self.gate_indices[frame])
-        if gate in self._projectors:
-            self._projectors.move_to_end(gate)
-            return self._projectors[gate]
+        cache = self._projectors
+        if positions_per_subset != 1:
+            cache = self.__dict__.setdefault('_grouped_projectors', OrderedDict())
+        key = (gate, positions_per_subset)
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
         from omegatomo.projector import proj
         m = self.static_manifest
         values = self._data(gate)
@@ -222,7 +226,7 @@ class XCATStudy:
         o.deviceNum = self.device.index or 0
         o.useAF = o.useImages = o.useCPU = False
         o.useHIPFastAtomics = torch.version.hip is not None
-        o.subsets = 120 if self.dynamic else self.num_subsets
+        o.subsets = 120 // positions_per_subset if self.dynamic else self.num_subsets
         o.subsetType = 8 if self.dynamic else 9
         o.seed = 67
         o.n_rays_transaxial = o.n_rays_axial = self.rays
@@ -234,9 +238,9 @@ class XCATStudy:
         o.vaimennus = np.asfortranarray(mu, dtype=np.float32)
         o.addProjector()
         o.initProj()
-        self._projectors[gate] = o
-        if len(self._projectors) > self.cache_size:
-            self._projectors.popitem(last=False)
+        cache[key] = o
+        if len(cache) > self.cache_size:
+            cache.popitem(last=False)
         return o
 
     def initial(self, frame, device):
@@ -286,6 +290,46 @@ class XCATStudy:
         o = self.projector(frame)
         weighted = projection * self._mask(projection.numel(), projection.device) * self._scale(frame)
         result = o.backwardProject(weighted, subset=self._selection(frame, subset))
+        return torch.cat([v.reshape(-1) for v in result]) if isinstance(result, (list, tuple)) else result.reshape(-1)
+
+    def interval_groups(self, frames):
+        """Group existing minibatch positions into exact strided OMEGA subsets."""
+        by_position = {}
+        for frame in frames:
+            position = self._selection(frame, 0)
+            by_position.setdefault(position, []).append(frame)
+        for width in (4, 2):
+            stride = 120 // width
+            for first in sorted({p % stride for p in by_position}):
+                positions = range(first, 120, stride)
+                if all(p in by_position for p in positions):
+                    yield [by_position.pop(p) for p in positions]
+        for repeated_frames in by_position.values():
+            yield [repeated_frames]
+
+    def forward_intervals(self, frames, image):
+        if len(frames) == 1:
+            return self.forward(frames[0], 0, image).reshape(1, -1)
+        frame = frames[0]
+        width = len(frames)
+        o = self.projector(frame, positions_per_subset=width)
+        sizes = np.prod(self.volume_shape_xyz, axis=1).tolist()
+        volumes = list(torch.split(image.reshape(-1), sizes)) if not self.full_fov else image.reshape(-1)
+        subset = self._selection(frame, 0) % (120 // width)
+        result = o.forwardProject(volumes, subset=subset)
+        result = result * self._mask(result.numel(), result.device) * self._scale(frame)
+        return result.reshape(2, width, -1).transpose(0, 1).reshape(width, -1)
+
+    def backward_intervals(self, frames, gradients):
+        if len(frames) == 1:
+            return self.backward(frames[0], 0, gradients.reshape(-1))
+        frame = frames[0]
+        width = len(frames)
+        o = self.projector(frame, positions_per_subset=width)
+        subset = self._selection(frame, 0) % (120 // width)
+        projection = gradients.reshape(width, 2, -1).transpose(0, 1).reshape(-1)
+        weighted = projection * self._mask(projection.numel(), projection.device) * self._scale(frame)
+        result = o.backwardProject(weighted, subset=subset)
         return torch.cat([v.reshape(-1) for v in result]) if isinstance(result, (list, tuple)) else result.reshape(-1)
 
 

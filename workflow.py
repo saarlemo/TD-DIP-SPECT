@@ -25,7 +25,9 @@ def prepare_data(gates):
 
 
 def reconstruct(gates, method, mode):
-    study = DATA / f'{gates}gates' / mode / f'gates_{gates}'
+    # The dynamic data directory stores separate cycle–gate counts for both TD-DIP modes.
+    measurement_directory = 'dynamic' if method == 'td_dip' else mode
+    study = DATA / f'{gates}gates' / measurement_directory / f'gates_{gates}'
     output = RESULTS / mode / f'gates_{gates}' / method
     run(f'reconstructions/{mode}_{method}.py', study, output, '--gates', gates)
 
