@@ -15,7 +15,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from scipy.io import loadmat
-from scipy.ndimage import map_coordinates, zoom
+from scipy.ndimage import zoom
 from scipy.sparse import csr_matrix
 
 GATE_COUNTS = (8, 16, 32)
@@ -82,22 +82,6 @@ def _configure_multiresolution(options, manifest, roi_shape, scale):
     axial_length = (fine_extension_per_side[2] + 1e-5) / roi_shape[2]
     CTEFOVCorrection(options, eFOVLengthTransaxial=transaxial_length,
                      eFOVLengthAxial=axial_length)
-
-
-def _crop_attenuation_to_roi(attenuation, source_spacing, roi_shape, roi_center):
-    """Sample full-FOV attenuation on the physical grid of the fine ROI."""
-    shape = np.asarray(roi_shape, dtype=np.int64)
-    spacing = np.asarray(source_spacing, dtype=np.float64)
-    source_origin = -np.asarray(attenuation.shape, dtype=np.float64) * spacing / 2
-    roi_origin = np.asarray(roi_center, dtype=np.float64) - shape * spacing / 2
-    axes = [
-        (roi_origin[axis] - source_origin[axis]) / spacing[axis]
-        + np.arange(shape[axis], dtype=np.float64)
-        for axis in range(3)
-    ]
-    coordinates = np.asarray(np.meshgrid(*axes, indexing='ij'), dtype=np.float64)
-    return map_coordinates(attenuation, coordinates, order=1, mode='constant',
-                           cval=0, prefilter=False).astype(np.float32)
 
 
 class XCATStudy:
@@ -211,8 +195,6 @@ class XCATStudy:
         o.colFxy = o.colFz = np.inf
         mu = _volume(self.static_root / m['attenuation_files'][gate])
         reconstruction_shape = np.asarray(m['reconstruction_shape_xyz'])
-        full_fov = np.asarray(m['image_shape_xyz']) * np.asarray(m['voxel_size_mm'])
-        source_spacing = full_fov / reconstruction_shape
         if tuple(mu.shape) != tuple(reconstruction_shape):
             mu = zoom(mu, reconstruction_shape / mu.shape, order=1, mode='nearest',
                       prefilter=False, grid_mode=True)
@@ -233,8 +215,7 @@ class XCATStudy:
         o.verbose = 0
         if not self.full_fov:
             _configure_multiresolution(o, m, self.roi_shape, self.coarse_scale)
-            roi_center = [o.oOffsetX, o.oOffsetY, o.oOffsetZ]
-            mu = _crop_attenuation_to_roi(mu, source_spacing, self.roi_shape, roi_center)
+        # OMEGA uses the full attenuation map even when the image grid has a fine ROI.
         o.vaimennus = np.asfortranarray(mu, dtype=np.float32)
         o.addProjector()
         o.initProj()
